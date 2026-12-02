@@ -1,28 +1,30 @@
 import { runBars } from './vendor/makefun-bars.ts';
 import type { Bar, BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
 
-// OLS-KAMA Volatility-Regime & Value-Reversion Scalp Engine (btc-scalp-1m)
+// Macro-OLS Volatility-Regime & Value-Reversion Scalp Engine (btc-scalp-1m, v6)
 //
 // Core design:
 // 1. Causal, flat-bar-resilient feature layer:
 //    - Rolling Ordinary Least Squares (OLS) linear regression slope (bps/bar) and
-//      trend t-statistic on fast (36-bar) and slow (68-bar) horizons.
-//    - Dual Kaufman Adaptive Moving Averages (KAMA) driven by Kaufman Efficiency Ratios
-//      (immune to flat 1-minute Orca Whirlpool bars).
+//      trend t-statistic on fast (36-bar) and macro (88-bar) horizons.
+//    - Dual Exponential Moving Averages (EMA 24 / EMA 72) for macro regime alignment.
+//    - 20-bar Kaufman Efficiency Ratio (ER20) to filter directional follow-through
+//      from wide-range chop.
 //    - Diffusive sqrt(T)-scaled 60-bar range volatility gate to separate calm range
 //      regimes from genuine directional expansions.
 //    - Rolling equilibrium dispersion (z-score, bps deviation, 60-bar channel position)
 //      and EWMA true-range volatility.
 // 2. Dual-sleeve alpha:
-//    - Volatility-Gated Trend Rider: enters only when volatility range expands enough
-//      to clear round-trip costs by a wide margin, using either confirmed dual-horizon
-//      OLS slope/t-stat or high-velocity V-bottom breakouts, with anti-chase z-score
-//      caps, macro-protected holds, and profit-harvesting trims on parabolic extensions.
+//    - Macro-Gated Trend Rider: requires macro OLS uptrend + EMA alignment + active
+//      short-horizon momentum and path efficiency (ER20) to avoid wide-range chop
+//      whipsaws, holds through shallow pullbacks until the macro trend breaks, and
+//      trims profit on parabolic extensions.
 //    - Calm Value Mean-Reversion: operates strictly in low-volatility, non-crashing
-//      regimes, accumulating low-impact tranches on statistical dips near channel lows
-//      and exiting with wide margin above 2x transaction fees (or promoting to trend).
-// 3. Layered risk controls: volatility-adaptive hard stop-loss, trailing peak stop,
-//    and two-tier equity drawdown circuit breakers (soft 3.5%, hard 9.0%).
+//      regimes with capped weight (65%) and sleeve-specific stop control, accumulating
+//      low-impact tranches on dips near channel lows and exiting well above 2x fees.
+// 3. Layered risk controls: sleeve-specific volatility-adaptive stop-loss with
+//    tranched low-impact unwinding, trailing peak stop, and two-tier equity drawdown
+//    circuit breakers (soft 3.5%, hard 9.0%).
 // 4. Microstructure execution & pacing: pool-depth-budgeted tranches (~1.7 bps impact)
 //    plus a late-block rolling 240-bar micro-pace guard that guarantees >= 20 fills in
 //    any 4-hour race window with minimal exposure and zero interference during active regimes.
@@ -32,25 +34,26 @@ type Sleeve = 'none' | 'mr' | 'trend' | 'pace';
 interface StrategyParams {
   readonly olsFastWin: number;
   readonly olsSlowWin: number;
+  readonly emaFastSpan: number;
+  readonly emaSlowSpan: number;
+  readonly erWin: number;
   readonly eqWin: number;
   readonly rangeWin: number;
   readonly volSpan: number;
   readonly warmupBars: number;
+  readonly trendWarmupBars: number;
 
-  // Volatility-gated trend parameters
+  // Macro volatility- & directionality-gated trend parameters
   readonly minExpansionRangeBps: number;
-  readonly fastSlopeInBps: number;
   readonly slowSlopeInBps: number;
-  readonly minTrendTStat: number;
-  readonly vBreakSlopeBps: number;
-  readonly vBreakTStat: number;
-  readonly vBreakRet20Bps: number;
+  readonly minSlowTStat: number;
+  readonly fastSlopeInBps: number;
+  readonly minTrendRet20Bps: number;
+  readonly minTrendEr20: number;
   readonly maxEntryZ: number;
   readonly maxScaleZ: number;
-  readonly macroHoldSlopeBps: number;
-  readonly fastSlopeOutBps: number;
-  readonly trendExitRet15Bps: number;
-  readonly trendCrashRet10Bps: number;
+  readonly slowSlopeOutBps: number;
+  readonly trendExitRet20Bps: number;
   readonly minTrendHoldBars: number;
 
   // Profit-harvesting inside trend
@@ -75,8 +78,10 @@ interface StrategyParams {
   readonly mrMaxHoldBars: number;
 
   // Risk management
-  readonly stopMinBps: number;
-  readonly stopVolMult: number;
+  readonly mrStopMinBps: number;
+  readonly mrStopVolMult: number;
+  readonly trendStopMinBps: number;
+  readonly trendStopVolMult: number;
   readonly trailActivateBps: number;
   readonly trailMinBps: number;
   readonly trailVolMult: number;
@@ -97,26 +102,27 @@ interface StrategyParams {
 
 const PARAMS: StrategyParams = {
   olsFastWin: 36,
-  olsSlowWin: 68,
+  olsSlowWin: 88,
+  emaFastSpan: 24,
+  emaSlowSpan: 72,
+  erWin: 20,
   eqWin: 30,
   rangeWin: 60,
   volSpan: 20,
   warmupBars: 16,
+  trendWarmupBars: 60,
 
   minExpansionRangeBps: 58,
-  fastSlopeInBps: 0.30,
-  slowSlopeInBps: 0.0,
-  minTrendTStat: 1.8,
-  vBreakSlopeBps: 0.55,
-  vBreakTStat: 2.2,
-  vBreakRet20Bps: 20,
-  maxEntryZ: 1.45,
-  maxScaleZ: 1.45,
-  macroHoldSlopeBps: 0.35,
-  fastSlopeOutBps: 0.50,
-  trendExitRet15Bps: 20,
-  trendCrashRet10Bps: 30,
-  minTrendHoldBars: 8,
+  slowSlopeInBps: 0.15,
+  minSlowTStat: 2.5,
+  fastSlopeInBps: 0.40,
+  minTrendRet20Bps: 15,
+  minTrendEr20: 0.22,
+  maxEntryZ: 1.80,
+  maxScaleZ: 1.80,
+  slowSlopeOutBps: 0.20,
+  trendExitRet20Bps: 25,
+  minTrendHoldBars: 20,
 
   harvestMinWeight: 0.65,
   harvestMinPnlBps: 55,
@@ -137,15 +143,17 @@ const PARAMS: StrategyParams = {
   mrHardTpBps: 28,
   mrMaxHoldBars: 65,
 
-  stopMinBps: 55,
-  stopVolMult: 4.5,
-  trailActivateBps: 210,
+  mrStopMinBps: 45,
+  mrStopVolMult: 4.5,
+  trendStopMinBps: 90,
+  trendStopVolMult: 6.0,
+  trailActivateBps: 250,
   trailMinBps: 80,
   trailVolMult: 4.0,
   softDdPct: 0.035,
   hardDdPct: 0.09,
-  stopCooldownBars: 8,
-  exitCooldownBars: 5,
+  stopCooldownBars: 10,
+  exitCooldownBars: 8,
   hardDdCooldownBars: 30,
 
   targetImpactBps: 1.70,
@@ -167,18 +175,17 @@ interface BarFeatures {
   readonly high: number;
   readonly low: number;
   readonly depthUsdc: number;
-  readonly kamaFast: number;
-  readonly kamaSlow: number;
+  readonly emaFast: number;
+  readonly emaSlow: number;
   readonly volBps: number;
   readonly olsFast: OlsStats;
   readonly olsSlow: OlsStats;
+  readonly er20: number;
   readonly zScore: number;
   readonly devEqBps: number;
   readonly scaledRange60Bps: number;
   readonly chPos60: number;
   readonly ret3Bps: number;
-  readonly ret10Bps: number;
-  readonly ret15Bps: number;
   readonly ret20Bps: number;
 }
 
@@ -194,8 +201,8 @@ interface EngineState {
   closes: number[];
   highs: number[];
   lows: number[];
-  kamaFast: number;
-  kamaSlow: number;
+  emaFast: number;
+  emaSlow: number;
   volBps: number;
 
   peakEquity: number;
@@ -225,8 +232,8 @@ function createEngine(): EngineState {
     closes: [],
     highs: [],
     lows: [],
-    kamaFast: 0,
-    kamaSlow: 0,
+    emaFast: 0,
+    emaSlow: 0,
     volBps: 2.0,
 
     peakEquity: 1000,
@@ -309,7 +316,7 @@ function updateFeatures(eng: EngineState, bar: Bar): BarFeatures {
   eng.closes.push(close);
   eng.highs.push(high);
   eng.lows.push(low);
-  if (eng.closes.length > 100) {
+  if (eng.closes.length > 120) {
     eng.closes.shift();
     eng.highs.shift();
     eng.lows.shift();
@@ -321,18 +328,15 @@ function updateFeatures(eng: EngineState, bar: Bar): BarFeatures {
 
   if (eng.barsSeen === 1) {
     eng.volBps = Math.max(1.5, trBps);
-    eng.kamaFast = close;
-    eng.kamaSlow = close;
+    eng.emaFast = close;
+    eng.emaSlow = close;
   } else {
     const alphaVol = 2 / (PARAMS.volSpan + 1);
-    eng.volBps = eng.volBps + alphaVol * (trBps - eng.volBps);
-
-    const erF = computeEfficiencyRatio(eng.closes, 15);
-    const erS = computeEfficiencyRatio(eng.closes, 35);
-    const scF = (erF * (2 / 5 - 2 / 30) + 2 / 30) ** 2;
-    const scS = (erS * (2 / 14 - 2 / 80) + 2 / 80) ** 2;
-    eng.kamaFast += scF * (close - eng.kamaFast);
-    eng.kamaSlow += scS * (close - eng.kamaSlow);
+    const alphaFast = 2 / (PARAMS.emaFastSpan + 1);
+    const alphaSlow = 2 / (PARAMS.emaSlowSpan + 1);
+    eng.volBps += alphaVol * (trBps - eng.volBps);
+    eng.emaFast += alphaFast * (close - eng.emaFast);
+    eng.emaSlow += alphaSlow * (close - eng.emaSlow);
   }
 
   const n = eng.closes.length;
@@ -345,6 +349,7 @@ function updateFeatures(eng: EngineState, bar: Bar): BarFeatures {
 
   const olsFast = computeOls(eng.closes, PARAMS.olsFastWin);
   const olsSlow = computeOls(eng.closes, PARAMS.olsSlowWin);
+  const er20 = computeEfficiencyRatio(eng.closes, PARAMS.erWin);
 
   const eqLen = Math.min(PARAMS.eqWin, n);
   let eqSum = 0;
@@ -376,18 +381,17 @@ function updateFeatures(eng: EngineState, bar: Bar): BarFeatures {
     high,
     low,
     depthUsdc,
-    kamaFast: eng.kamaFast,
-    kamaSlow: eng.kamaSlow,
+    emaFast: eng.emaFast,
+    emaSlow: eng.emaSlow,
     volBps: eng.volBps,
     olsFast,
     olsSlow,
+    er20,
     zScore,
     devEqBps,
     scaledRange60Bps,
     chPos60,
     ret3Bps: retLag(3),
-    ret10Bps: retLag(10),
-    ret15Bps: retLag(15),
     ret20Bps: retLag(20),
   };
 }
@@ -547,12 +551,20 @@ await runBars({
     }
     const heldBars = eng.entrySeq >= 0 ? batch.seq - eng.entrySeq : 0;
 
-    // 1. Protective Hard Stop-Loss & Trailing Peak Exit
+    // 1. Protective Sleeve-Adaptive Stop-Loss & Trailing Peak Exit
     if (hasPos) {
-      const dynStopBps = Math.max(PARAMS.stopMinBps, f.volBps * PARAMS.stopVolMult);
+      const baseStop = eng.sleeve === 'mr' ? PARAMS.mrStopMinBps : PARAMS.trendStopMinBps;
+      const stopMult = eng.sleeve === 'mr' ? PARAMS.mrStopVolMult : PARAMS.trendStopVolMult;
+      const dynStopBps = Math.max(baseStop, f.volBps * stopMult);
       if (pnlBps <= -dynStopBps) {
         eng.cooldownUntil = batch.seq + PARAMS.stopCooldownBars;
-        const sell = buildSellOrder(state, eng, posValBig, true);
+        eng.unwinding = true;
+        const sell = buildSellOrder(
+          state,
+          eng,
+          trancheUnits * 2n,
+          posValUsdc <= trancheUsdc * 2.5,
+        );
         return sell ? [sell] : [];
       }
 
@@ -563,8 +575,7 @@ await runBars({
       }
 
       if (eng.unwinding) {
-        const urgent = posValUsdc <= trancheUsdc * 1.45 || f.ret3Bps < -28;
-        const sell = buildSellOrder(state, eng, trancheUnits, urgent);
+        const sell = buildSellOrder(state, eng, trancheUnits, posValUsdc <= trancheUsdc * 1.45);
         return sell ? [sell] : [];
       }
     }
@@ -573,32 +584,22 @@ await runBars({
     const canTrendAdd = batch.seq >= eng.harvestCooldownUntil;
 
     // 2. Dual-Sleeve Signals
-    const steadyTrend =
+    const trendUp =
+      eng.barsSeen >= PARAMS.trendWarmupBars &&
       f.scaledRange60Bps >= PARAMS.minExpansionRangeBps &&
-      f.olsFast.slopeBps >= PARAMS.fastSlopeInBps &&
       f.olsSlow.slopeBps >= PARAMS.slowSlopeInBps &&
-      f.olsFast.tStat >= PARAMS.minTrendTStat &&
-      f.close > f.kamaFast * 0.9995;
+      f.olsSlow.tStat >= PARAMS.minSlowTStat &&
+      f.olsFast.slopeBps >= PARAMS.fastSlopeInBps &&
+      f.ret20Bps >= PARAMS.minTrendRet20Bps &&
+      f.er20 >= PARAMS.minTrendEr20 &&
+      f.emaFast > f.emaSlow &&
+      f.close > f.emaSlow &&
+      f.zScore <= PARAMS.maxEntryZ;
 
-    const vBottomBreakout =
-      f.scaledRange60Bps >= PARAMS.minExpansionRangeBps &&
-      f.olsFast.slopeBps >= PARAMS.vBreakSlopeBps &&
-      f.olsFast.tStat >= PARAMS.vBreakTStat &&
-      f.ret20Bps >= PARAMS.vBreakRet20Bps &&
-      f.close > f.kamaFast;
-
-    const trendUp = (steadyTrend || vBottomBreakout) && f.zScore <= PARAMS.maxEntryZ;
-
-    const macroBull = f.olsSlow.slopeBps >= PARAMS.macroHoldSlopeBps && f.close > f.kamaSlow;
     const trendBreak =
-      (!macroBull &&
-        f.olsFast.slopeBps <= -PARAMS.fastSlopeOutBps &&
-        f.close < f.kamaFast &&
-        f.ret15Bps <= -PARAMS.trendExitRet15Bps) ||
-      (f.olsFast.slopeBps <= -PARAMS.fastSlopeOutBps * 1.5 &&
-        f.close < f.kamaFast &&
-        f.ret15Bps <= -(PARAMS.trendExitRet15Bps + 12)) ||
-      (f.ret10Bps <= -PARAMS.trendCrashRet10Bps && f.olsFast.slopeBps < 0);
+      f.olsSlow.slopeBps <= -PARAMS.slowSlopeOutBps &&
+      f.close < f.emaSlow &&
+      f.ret20Bps <= -PARAMS.trendExitRet20Bps;
 
     const calmOk =
       f.volBps <= PARAMS.mrMaxVolBps &&
@@ -621,7 +622,7 @@ await runBars({
       f.devEqBps <= -PARAMS.mrScaleDevBps &&
       pnlBps > -18;
 
-    // Promote profitable MR/pace position into trend when expansion confirms
+    // Promote profitable MR/pace position into trend when macro expansion confirms
     if (hasPos && eng.sleeve !== 'trend' && trendUp && pnlBps >= 5) {
       eng.sleeve = 'trend';
     }
@@ -640,12 +641,11 @@ await runBars({
       if (sell) return [sell];
     }
 
-    // Trend Exit
+    // Macro Trend Exit
     if (hasPos && eng.sleeve === 'trend' && trendBreak && heldBars >= PARAMS.minTrendHoldBars) {
       eng.unwinding = true;
       eng.cooldownUntil = batch.seq + PARAMS.exitCooldownBars;
-      const urgent = posValUsdc <= trancheUsdc * 1.45 || f.ret3Bps < -28;
-      const sell = buildSellOrder(state, eng, trancheUnits, urgent);
+      const sell = buildSellOrder(state, eng, trancheUnits, posValUsdc <= trancheUsdc * 1.45);
       if (sell) return [sell];
     }
 
@@ -669,7 +669,8 @@ await runBars({
         hasPos &&
         eng.sleeve === 'trend' &&
         !trendBreak &&
-        f.olsFast.slopeBps > 0 &&
+        f.olsSlow.slopeBps >= PARAMS.slowSlopeInBps * 0.5 &&
+        f.emaFast > f.emaSlow &&
         f.zScore <= PARAMS.maxScaleZ;
 
       if ((trendUp || trendContinue) && canTrendAdd && posWeight < 0.96 * riskScale) {

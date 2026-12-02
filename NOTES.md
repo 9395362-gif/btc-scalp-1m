@@ -111,3 +111,46 @@ Why v5 over v4 (despite v4's +0.95 USDC higher proxy full-window PnL):
 - Determinism grep on `main.ts` confirms zero occurrences of `Date`, `Math.random`, `performance.now`, `hrtime`, or `process.env`.
 - Official `grade-local --driver process` confirmed `L1 regrade reproduced byte for byte`.
 - Total repository size verified well below the `1,048,576` byte limit.
+
+---
+
+## 6. v6 Retune Log — Real Dec 1 Dev Window (`btc-race-4h-20261201-1000`)
+
+### Diagnosis on Dec 1 (`dataset_sha256 eba532f5…`, 1,440 bars)
+Reproducing v5 on the real Dec 1 dev window gave **-20.054773 USDC** (`212` trades, `0.333` WR, `2.64%` max DD, `10.533027` fees; `action_log_sha256 21383268…`) vs **+15.912109 USDC** on Nov 29. Episode-level attribution showed:
+1. **100% of Dec 1 losses came from the trend sleeve (-21.32 USDC across 11 episodes, 8 losers);** the calm MR sleeve fired once (`[952..969]`) and profited **+1.27 USDC**.
+2. **180° phase-shift whipsaw in H1 chop (`bars 0..600`):** Dec 1 H1 featured wide 80–150 bps oscillating ranges with ~30–50 bar half-cycles and near-zero 4h efficiency (`ER 0.01–0.05`). The fast `36-bar OLS` + ungated `vBottomBreakout` entered near the top of dead-cat bounces (`bars 162, 275, 358, 427`, losing `-13.33 USDC` combined) and exited near local bottoms.
+3. **Anti-chase inversion & premature trend shakeouts in H2 (`bars 630..1439`, `+578 bps` rally):** `maxEntryZ / maxScaleZ = 1.45` blocked scaling during real breakouts (`974..986`), then let blind `trendContinue` (`olsFast > 0`) stack 9 tranches after spikes rolled over (`1163..1242`, ending in a single-bar `$984` hard-stop dump at `-7.06 USDC`). Meanwhile, fast `trendBreak` shook out of normal 30–40 bps pullbacks.
+
+### Candidate Iteration Summary (Dec 1 & Nov 29)
+
+| Candidate | Core Change | Dec 1 PnL (1x) | Dec 1 PnL (2x) | Dec 1 Tr / DD | Nov 29 PnL (1x) | Nov 29 PnL (2x) | Nov 29 Tr / DD | Notes |
+| --- | --- | ---: | ---: | --- | ---: | ---: | --- | --- |
+| **v5 (baseline)** | Fast 36/68 OLS + KAMA + `vBottomBreakout` + `maxZ 1.45` | -20.05 | -30.59 | 212 / 2.64% | +15.91 | +9.46 | 133 / 0.82% | Verified baseline (`grade-local`). |
+| **v6a (ablation)** | Stricter `vBreak` (`r2 >= 0.45`, `sl/vol >= 0.14`) + `trendZ` + `weakDriftExit` | -11.26 | — | 194 / 2.70% | +14.01 | — | 144 / 0.83% | Helped +8.8 USDC but 36-bar OLS still whipped in 40-bar chop cycles. |
+| **v6b (M1 macro)** | Replace fast trend/vBreak with macro OLS (`68`) + EMA (`24/72`) + macro exit + tranched stop unwind | +5.30 | -1.21 | 139 / 2.25% | +1.15 | -3.90 | 133 / 1.20% | Breakthrough: H2 jumped to +26 USDC; `win=68` still too short for Nov 29 pullback at bar 1300. |
+| **v6c (macro-80 + ER20)** | `olsSlowWin = 80`, active momentum confirmation (`olsFast >= 0.40`, `ret20 >= 15`, `er20 >= 0.22`) | +7.24 | +0.83 | 135 / 2.06% | +15.14 | +10.73 | 122 / 0.82% | Both windows positive at 2x fees; 11/11 rolling 4h pass on both. |
+| **v6d (macro-88 + MR stop)** | Center of plateau (`olsSlowWin = 88`, `minSlowTStat = 2.5`) + sleeve-specific MR stop (`45 bps`) + `mrMaxWeight = 0.65` | +16.16 | +10.06 | 126 / 0.82% | +15.32 | +9.37 | 124 / 0.82% | Strongest PnL/DD, but lower `mrMaxWeight` fragmented quiet blocks into more pace episodes (18% WR). |
+| **v6 (FINAL)** | `olsSlowWin = 88`, `minSlowTStat = 2.5`, `emaFast/Slow = 24/72`, `er20 >= 0.22`, `fastSlope >= 0.40`, `ret20 >= 15`, `maxZ = 1.80`, `mrStop = 45` / `trendStop = 90` (tranched unwind), `mrMaxWeight = 0.90` | **+15.57** | **+9.34** | **126 / 0.98%** | **+15.34** | **+9.27** | **123 / 0.82%** | **Selected.** Zero losing trend trades on either window; +35.6 USDC vs v5 on Dec 1; no Nov 29 regression; 33.3% / 31.3% WR; broad flat plateau. |
+
+### Architecture & Parameter Changes (v5 -> v6)
+- **Trend horizon aligned to multi-hour moves (removes 30–40 bar chop whipsaw):**
+  - Replaced fast `steadyTrend` + `vBottomBreakout` + KAMA with a single macro-confirmed trend gate: `olsSlowWin` `68 -> 88`, `slowSlopeInBps` `0.0 -> 0.15`, `minSlowTStat = 2.5`, plus dual EMA regime alignment (`emaFastSpan = 24`, `emaSlowSpan = 72`, `emaFast > emaSlow && close > emaSlow`), `trendWarmupBars = 60`.
+  - Added active momentum & path-efficiency confirmation on entry: `fastSlopeInBps` `0.30 -> 0.40`, `minTrendRet20Bps = 15`, `minTrendEr20 = 0.22` (`erWin = 20`).
+  - Relaxed anti-chase caps (`maxEntryZ`, `maxScaleZ`: `1.45 -> 1.80`) and gated `trendContinue` on macro slope (`olsSlow >= 0.075`) + `emaFast > emaSlow`.
+  - Replaced noisy 3-branch fast `trendBreak` with macro exit (`slowSlopeOutBps = 0.20`, `close < emaSlow`, `ret20 <= -25`, `minTrendHoldBars` `8 -> 20`, `exitCooldownBars` `5 -> 8`).
+- **Sleeve-adaptive risk & low-impact stop unwind:**
+  - Split stop-loss by sleeve: `mrStopMinBps = 45` / `mrStopVolMult = 4.5` (tight, matched to MR's `+28 bps` TP) vs `trendStopMinBps = 90` / `trendStopVolMult = 6.0` (room for macro pullbacks), `trailActivateBps` `210 -> 250`, `stopCooldownBars` `8 -> 10`.
+  - Changed hard stop-loss from a single-bar full-equity dump (~19 bps impact) to a 2-tranche impact-budgeted unwind (`trancheUnits * 2n` + `eng.unwinding = true`).
+- **Unchanged:** Calm Value MR entry/exit logic (`mrMaxWeight = 0.90`, `mrMaxVolBps = 5.0`, `mrHardTpBps = 28`), impact-budgeted tranche sizing (`$103–$109`), and Rolling 240-bar Stacked Micro-Pace Guard.
+
+### Rolling 4-Hour (240-Bar) Slices & Robustness (v6 Final)
+- **Dec 1 rolling 4h (11 slices, stride 120):** **11 / 11 PASS** (`20–23` non-flatten trades, `0` rejections, max DD `<= 1.01%`); 5/11 profitable (`[480..719]` `+6.29`, `[600..839]` `+11.93`, `[840..1079]` `+4.26`, `[1080..1319]` `+0.63`, `[1200..1439]` `+3.49`), chop slices `[240..479]` `-1.43` and `[360..599]` `-2.99`.
+- **Nov 29 rolling 4h (11 slices, stride 120):** **11 / 11 PASS** (`20–22` non-flatten trades, `0` rejections, max DD `<= 0.81%`); 6/11 profitable (avg `+0.44 USDC`, `[1080..1319]` improved from `-5.28` to `+0.50`, `[1200..1439]` `+10.86`).
+- **Parameter sensitivity:** One-at-a-time ±15–25% perturbations across all 15 strategy parameters (`olsSlowWin 78..94`, `slowTIn 2.4..3.6`, `slowSlopeIn 0.11..0.20`, `minEr20 0.16..0.28`, `maxZ 1.45..2.20`, `mrStopMinBps 38..55`, etc.) remained cleanly positive on **both** Dec 1 and Nov 29.
+- **Missing-bar stress test** (24 dropped bars / 1.7%): Dec 1 `+12.27 USDC` (`0.92%` DD), Nov 29 `+11.46 USDC` (`1.00%` DD), zero errors.
+
+### Official `grade-local --driver process` Verification (v6 Final, 2x Determinism Runs)
+- **Dec 1 (`eba532f5…`):** **+15.572678 USDC** (2x fees **+9.335710**), `126` trades, `0` rejected, `0.333` WR, `0.981%` max DD, `6.180207` fees, Sharpe `0.0265`, `compliant: true`, `l1.reproduced: true`.
+- **Nov 29 (`61cd95c0…` / proxy kit):** **+15.342392 USDC** (2x fees **+9.269222**), `123` trades, `0` rejected, `0.313` WR, `0.819%` max DD, `6.005400` fees, Sharpe `0.0300`, `compliant: true`, `l1.reproduced: true`.
+- Two consecutive `grade-local` runs per window produced byte-identical `result_sha256` and `action_log_sha256`.
